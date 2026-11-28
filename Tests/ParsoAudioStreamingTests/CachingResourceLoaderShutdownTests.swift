@@ -33,6 +33,12 @@ private final class GatedBodyProtocol: URLProtocol {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() { Self.releaseLastPart.signal() }
 
+    /// `DispatchSemaphore.wait` is `noasync`; the async test blocks on the
+    /// gated body through this synchronous wrapper.
+    static func waitForFirstPart() -> DispatchTimeoutResult {
+        firstPartSent.wait(timeout: .now() + 10)
+    }
+
     override func startLoading() {
         let total = Self.firstPart.count + Self.lastPart.count
         let headers = [
@@ -110,7 +116,7 @@ struct CachingResourceLoaderShutdownTests {
         defer { GatedBodyProtocol.releaseLastPart.signal() }
 
         let serving = Task { try await loader.serve(NullServeSink(), total: Int64(first.count + last.count)) }
-        #expect(GatedBodyProtocol.firstPartSent.wait(timeout: .now() + 10) == .success,
+        #expect(GatedBodyProtocol.waitForFirstPart() == .success,
                 "the first half must be in flight before shutdown")
 
         // The work unit ends here: same order as `Session.shutdown()`.
