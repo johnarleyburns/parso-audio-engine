@@ -91,9 +91,17 @@ public final class CachingResourceLoader: NSObject, @unchecked Sendable, AVAsset
         didShutdown = true
         let tasks = inFlight
         inFlight.removeAll()
+        // Close under the lock: `writeFile` also holds it, so the handle can
+        // never be closed in the middle of a write. A request that is still
+        // being served then finds `didShutdown` set and stops touching disk
+        // instead of writing through a closed `FileHandle` (which raises an
+        // Objective-C exception that `try?` cannot catch).
+        if let h = fileHandle {
+            try? h.close()
+            fileHandle = nil
+        }
         stateLock.unlock()
         tasks.forEach { $0.cancel() }
-        if let h = fileHandle { try? h.close(); fileHandle = nil }
     }
 
     // MARK: - AVAssetResourceLoaderDelegate
@@ -318,8 +326,16 @@ public final class CachingResourceLoader: NSObject, @unchecked Sendable, AVAsset
         return try? handle.read(upToCount: Int(length))
     }
 
-    private func writeFile(_ url: URL, offset: Int64, data: Data) {
+    /// Internal rather than private so the shutdown contract is testable.
+    /// Holds `stateLock` for the whole write so `shutdown()` cannot close the
+    /// handle mid-write, and refuses to run at all once shut down — otherwise
+    /// a late flush would either reopen the file or raise
+    /// `NSFileHandleOperationException` on the closed handle.
+    func writeFile(_ url: URL, offset: Int64, data: Data) {
         guard !data.isEmpty else { return }
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard !didShutdown else { return }
         if fileHandle == nil { fileHandle = try? FileHandle(forWritingTo: url) }
         guard let handle = fileHandle else { return }
         try? handle.seek(toOffset: UInt64(offset))
