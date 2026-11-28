@@ -5,6 +5,11 @@ The public API reached **1.0.0** after validation by the first real integrations
 (see docs/SPEC.md §17). The `1.1.0` feature line is tagged; the current release is `1.2.0`.
 
 ## [Unreleased]
+### Fixed
+- `CachingResourceLoader.shutdown()` is now final for the cache write handle: writes are serialized
+  with shutdown and become no-ops afterwards. Previously a serve flush that landed after shutdown
+  wrote through a closed `FileHandle`, raising an uncatchable Objective-C exception (TestFlight
+  SIGABRT during remote-sparse indexing, Platterhead build 1046).
 
 ## [1.2.0] - 2026-09-16
 ### Added
