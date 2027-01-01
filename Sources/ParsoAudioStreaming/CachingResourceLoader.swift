@@ -24,19 +24,29 @@ public struct CachingResourceLoaderConfig: Sendable {
     public var requestTimeout: TimeInterval
     public var resourceTimeout: TimeInterval
     public var chunkSize: Int
+    /// How long to wait before each reconnect when the connection drops. The
+    /// list starts over whenever new bytes arrive, so it bounds one outage, not
+    /// the whole file. Until this loader has received anything, only the first
+    /// two entries are used: starting playback while offline should say so
+    /// quickly. Empty disables reconnecting.
+    public var reconnectDelays: [TimeInterval]
+
+    public static let defaultReconnectDelays: [TimeInterval] = [0.5, 1, 2, 4, 8, 15]
 
     public init(scheme: String,
                 headers: [String: String] = [:],
                 keyStrategy: CacheKeyStrategy = .sha256WithExtension,
                 requestTimeout: TimeInterval = 30,
                 resourceTimeout: TimeInterval = 3600,
-                chunkSize: Int = 32 * 1024) {
+                chunkSize: Int = 32 * 1024,
+                reconnectDelays: [TimeInterval] = CachingResourceLoaderConfig.defaultReconnectDelays) {
         self.scheme = scheme
         self.headers = headers
         self.keyStrategy = keyStrategy
         self.requestTimeout = requestTimeout
         self.resourceTimeout = resourceTimeout
         self.chunkSize = chunkSize
+        self.reconnectDelays = reconnectDelays
     }
 }
 
@@ -51,6 +61,10 @@ public final class CachingResourceLoader: NSObject, @unchecked Sendable, AVAsset
     private var inFlight: [Task<Void, Never>] = []
     private var didShutdown = false
     private var fileHandle: FileHandle?
+    /// The cache-entry generation `fileHandle` was opened for. A removed entry's
+    /// handle still points at the deleted file, so it must not be reused.
+    private var fileHandleGeneration = 0
+    private var hasReceivedBytes = false
     private var resolvedURL: URL?
     private var resolvedContentType: String?
     private var resolvedSupportsByteRanges = true
@@ -164,8 +178,24 @@ public final class CachingResourceLoader: NSObject, @unchecked Sendable, AVAsset
         var request = URLRequest(url: originalURL)
         for (f, v) in config.headers { request.setValue(v, forHTTPHeaderField: f) }
         request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
-        let (_, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        var failures = 0
+        var probed: HTTPURLResponse?
+        while probed == nil {
+            do {
+                let (_, response) = try await session.data(for: request)
+                guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+                if StreamReconnectPolicy.isTransient(statusCode: http.statusCode) {
+                    throw TransientStatusError()
+                }
+                probed = http
+            } catch {
+                guard try await waitToReconnect(after: error, failures: failures) else {
+                    throw error is TransientStatusError ? URLError(.badServerResponse) : error
+                }
+                failures += 1
+            }
+        }
+        guard let http = probed else { throw URLError(.badServerResponse) }
         withLock {
             resolvedURL = http.url ?? originalURL
             if let mime = http.value(forHTTPHeaderField: "Content-Type")?
@@ -216,11 +246,8 @@ public final class CachingResourceLoader: NSObject, @unchecked Sendable, AVAsset
         guard endRequested > start else { return }
 
         let fileURL = await store.fileURL(for: cacheKey)
-        if !FileManager.default.fileExists(atPath: fileURL.path) {
-            FileManager.default.createFile(atPath: fileURL.path, contents: nil)
-        }
-
         var cursor = start
+        var failures = 0
         while cursor < endRequested {
             try Task.checkCancellation()
 
@@ -234,64 +261,105 @@ public final class CachingResourceLoader: NSObject, @unchecked Sendable, AVAsset
                 }
             }
 
-            let rangeHeader: String
-            if endRequested < Int64.max && total > 0 {
-                rangeHeader = "bytes=\(cursor)-\(endRequested - 1)"
-            } else if total > 0, cursor < total {
-                rangeHeader = "bytes=\(cursor)-\(total - 1)"
-            } else {
-                rangeHeader = "bytes=\(cursor)-"
+            // Read after the cache check, which may itself drop a damaged entry.
+            let generation = await store.generation(for: cacheKey)
+            if !FileManager.default.fileExists(atPath: fileURL.path) {
+                FileManager.default.createFile(atPath: fileURL.path, contents: nil)
             }
-
-            var req = URLRequest(url: withLock { resolvedURL } ?? originalURL)
-            for (f, v) in config.headers { req.setValue(v, forHTTPHeaderField: f) }
-            if supportsByteRanges { req.setValue(rangeHeader, forHTTPHeaderField: "Range") }
-
-            let (bytes, response) = try await session.bytes(for: req)
-            guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-            let knownTotal = await store.totalBytes(for: cacheKey) ?? total
-            let decision = RemoteStreamingResponsePolicy.dataResponse(
-                statusCode: http.statusCode,
-                contentRange: http.value(forHTTPHeaderField: "Content-Range"),
-                expectedContentLength: http.expectedContentLength,
-                cursor: cursor,
-                knownTotalBytes: knownTotal
-            )
-            var chunkedFullStream = false
-            switch decision {
-            case .ranged:
-                break
-            case .fullBody(let fullTotal):
-                withLock { resolvedSupportsByteRanges = false }
-                await store.setContentLength(fullTotal, for: cacheKey)
-            case .none:
-                // Chunked / no-Content-Length 200: the origin gave us neither a
-                // `Content-Range` nor a usable length. Stream the whole body to
-                // EOF and satisfy the request from the buffer instead of
-                // throwing `.badServerResponse` (silent playback death).
-                guard http.statusCode == 200, cursor == 0 else { throw URLError(.badServerResponse) }
-                withLock { resolvedSupportsByteRanges = false }
-                chunkedFullStream = true
-                endRequested = Int64.max
-            }
-
-            var buf: [UInt8] = []
-            buf.reserveCapacity(config.chunkSize)
-            var written: [Range<Int64>] = []
-
-            func flush() {
-                guard !buf.isEmpty else { return }
-                let chunk = Data(buf)
-                writeFile(fileURL, offset: cursor, data: chunk)
-                written.append(cursor..<(cursor + Int64(chunk.count)))
-                if cursor < endRequested {
-                    let usable = min(Int64(chunk.count), endRequested - cursor)
-                    if usable > 0 { dr.serveRespond(with: chunk.prefix(Int(usable))) }
+            let attemptStart = cursor
+            do {
+                let reachedEnd = try await streamBody(
+                    to: dr, fileURL: fileURL, generation: generation,
+                    cursor: &cursor, endRequested: &endRequested, total: total)
+                if reachedEnd || cursor >= endRequested { break }
+                // The body ended early without an error: same as a drop.
+                throw URLError(.networkConnectionLost)
+            } catch {
+                // A server that ignores ranges cannot continue from the middle.
+                guard cursor == 0 || supportsByteRanges else { throw error }
+                if cursor > attemptStart { failures = 0 }
+                guard try await waitToReconnect(after: error, failures: failures) else {
+                    throw error is TransientStatusError ? URLError(.badServerResponse) : error
                 }
-                cursor += Int64(chunk.count)
-                buf.removeAll(keepingCapacity: true)
+                failures += 1
             }
+        }
+    }
 
+    /// One network request from `cursor`, written to the cache and handed to the
+    /// player as it arrives. Whatever reached the disk is recorded even when the
+    /// connection drops, so a reconnect or a later play never fetches it again.
+    /// Returns true when a length-less stream was read to its end.
+    private func streamBody(to dr: ResourceServeSink, fileURL: URL, generation: Int,
+                            cursor: inout Int64, endRequested: inout Int64, total: Int64) async throws -> Bool {
+        let rangeHeader: String
+        if endRequested < Int64.max && total > 0 {
+            rangeHeader = "bytes=\(cursor)-\(endRequested - 1)"
+        } else if total > 0, cursor < total {
+            rangeHeader = "bytes=\(cursor)-\(total - 1)"
+        } else {
+            rangeHeader = "bytes=\(cursor)-"
+        }
+
+        var req = URLRequest(url: withLock { resolvedURL } ?? originalURL)
+        for (f, v) in config.headers { req.setValue(v, forHTTPHeaderField: f) }
+        if supportsByteRanges { req.setValue(rangeHeader, forHTTPHeaderField: "Range") }
+
+        let (bytes, response) = try await session.bytes(for: req)
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        if StreamReconnectPolicy.isTransient(statusCode: http.statusCode) {
+            throw TransientStatusError()
+        }
+        let knownTotal = await store.totalBytes(for: cacheKey) ?? total
+        let decision = RemoteStreamingResponsePolicy.dataResponse(
+            statusCode: http.statusCode,
+            contentRange: http.value(forHTTPHeaderField: "Content-Range"),
+            expectedContentLength: http.expectedContentLength,
+            cursor: cursor,
+            knownTotalBytes: knownTotal
+        )
+        var chunkedFullStream = false
+        switch decision {
+        case .ranged:
+            break
+        case .fullBody(let fullTotal):
+            withLock { resolvedSupportsByteRanges = false }
+            await store.setContentLength(fullTotal, for: cacheKey)
+        case .none:
+            // Chunked / no-Content-Length 200: the origin gave us neither a
+            // `Content-Range` nor a usable length. Stream the whole body to
+            // EOF and satisfy the request from the buffer instead of
+            // throwing `.badServerResponse` (silent playback death).
+            guard http.statusCode == 200, cursor == 0 else { throw URLError(.badServerResponse) }
+            withLock { resolvedSupportsByteRanges = false }
+            chunkedFullStream = true
+            endRequested = Int64.max
+        }
+
+        var buf: [UInt8] = []
+        buf.reserveCapacity(config.chunkSize)
+        var written = ByteRangeMap()
+
+        func flush() {
+            guard !buf.isEmpty else { return }
+            withLock { hasReceivedBytes = true }
+            let chunk = Data(buf)
+            // Only bytes that reached the disk may be recorded as cached. A full
+            // disk or a loader that was shut down still plays, but recording
+            // them would leave a hole that later plays back as damaged audio.
+            if writeFile(fileURL, offset: cursor, data: chunk, generation: generation) {
+                written.insert(cursor..<(cursor + Int64(chunk.count)))
+            }
+            if cursor < endRequested {
+                let usable = min(Int64(chunk.count), endRequested - cursor)
+                if usable > 0 { dr.serveRespond(with: chunk.prefix(Int(usable))) }
+            }
+            cursor += Int64(chunk.count)
+            buf.removeAll(keepingCapacity: true)
+        }
+
+        var failure: (any Error)?
+        do {
             for try await byte in bytes {
                 buf.append(byte)
                 if buf.count >= config.chunkSize {
@@ -299,22 +367,42 @@ public final class CachingResourceLoader: NSObject, @unchecked Sendable, AVAsset
                     flush()
                 }
             }
-            flush()
-
-            for range in written.reversed() {
-                await store.recordWrite(range: range, for: cacheKey)
-            }
-            if chunkedFullStream {
-                // The body is now fully buffered on disk; pin the real length so
-                // the entry reads back as complete for offline replay.
-                if cursor > 0 {
-                    await store.setContentLength(cursor, for: cacheKey)
-                    await store.recordWrite(range: 0..<cursor, for: cacheKey)
-                }
-                break
-            }
-            if cursor >= endRequested { break }
+        } catch {
+            failure = error
         }
+        if !Task.isCancelled { flush() }
+
+        for range in written.ranges {
+            await store.recordWrite(range: range, for: cacheKey, generation: generation)
+        }
+        if let failure { throw failure }
+        try Task.checkCancellation()
+        if chunkedFullStream, cursor > 0, written.covers(total: cursor) {
+            // The body is now fully buffered on disk; pin the real length so
+            // the entry reads back as complete for offline replay.
+            await store.setContentLength(cursor, for: cacheKey)
+            await store.recordWrite(range: 0..<cursor, for: cacheKey, generation: generation)
+        }
+        return chunkedFullStream
+    }
+
+    // MARK: - Reconnecting
+
+    private struct TransientStatusError: Error {}
+
+    /// Waits out the next reconnect delay. Returns false when `error` is not a
+    /// connection problem or the delays are used up, and throws if cancelled.
+    private func waitToReconnect(after error: any Error, failures: Int) async throws -> Bool {
+        try Task.checkCancellation()
+        guard error is TransientStatusError || StreamReconnectPolicy.isTransient(error),
+              let delay = StreamReconnectPolicy.delay(
+                afterFailures: failures, delays: config.reconnectDelays,
+                hasReceivedBytes: withLock { hasReceivedBytes })
+        else { return false }
+        // The mirror a redirect chose may be what failed; ask the origin again.
+        withLock { resolvedURL = nil }
+        try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+        return true
     }
 
     // MARK: - Sparse file IO
@@ -331,15 +419,27 @@ public final class CachingResourceLoader: NSObject, @unchecked Sendable, AVAsset
     /// handle mid-write, and refuses to run at all once shut down — otherwise
     /// a late flush would either reopen the file or raise
     /// `NSFileHandleOperationException` on the closed handle.
-    func writeFile(_ url: URL, offset: Int64, data: Data) {
-        guard !data.isEmpty else { return }
+    /// Returns whether the bytes are on disk.
+    @discardableResult
+    func writeFile(_ url: URL, offset: Int64, data: Data, generation: Int = 0) -> Bool {
+        guard !data.isEmpty else { return false }
         stateLock.lock()
         defer { stateLock.unlock() }
-        guard !didShutdown else { return }
+        guard !didShutdown, generation >= fileHandleGeneration else { return false }
+        if generation > fileHandleGeneration {
+            try? fileHandle?.close()
+            fileHandle = nil
+            fileHandleGeneration = generation
+        }
         if fileHandle == nil { fileHandle = try? FileHandle(forWritingTo: url) }
-        guard let handle = fileHandle else { return }
-        try? handle.seek(toOffset: UInt64(offset))
-        try? handle.write(contentsOf: data)
+        guard let handle = fileHandle else { return false }
+        do {
+            try handle.seek(toOffset: UInt64(offset))
+            try handle.write(contentsOf: data)
+            return true
+        } catch {
+            return false
+        }
     }
 }
 

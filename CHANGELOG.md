@@ -2,9 +2,26 @@
 
 All notable changes are documented here. Format: Keep a Changelog; scheme: SemVer.
 The public API reached **1.0.0** after validation by the first real integrations
-(see docs/SPEC.md §17). The current release is `1.6.1`.
+(see docs/SPEC.md §17). The current release is `1.6.3`.
 
 ## [Unreleased]
+
+## [1.6.3] - 2027-01-01
+### Added
+- `CachingResourceLoaderConfig.reconnectDelays` and `StreamReconnectPolicy`.
+- `SparseCacheStore.discardStreamedCopy(for:)`, so an app can drop a damaged streamed file and
+  fetch it again. Offline (durable) entries are never touched.
+### Fixed
+- `CachingResourceLoader` reconnects when the connection drops, times out, or the server answers
+  408/429/5xx, continuing from the last byte received. Previously one drop failed the player item.
+  Waits between attempts add up to about 30 seconds per outage, or 1.5 seconds if nothing has arrived yet.
+- Bytes received before a drop are now recorded as cached instead of being downloaded again.
+- Bytes that never reached the disk (full disk, or a loader already shut down) are no longer
+  recorded as cached, which left holes that played back as undecodable audio.
+- A download still running when its cache entry is removed can no longer mark the new, empty file
+  as filled.
+
+## [1.6.2] - 2026-11-28
 ### Fixed
 - `CachingResourceLoader.shutdown()` is now final for the cache write handle: writes are serialized
   with shutdown and become no-ops afterwards. Previously a serve flush that landed after shutdown

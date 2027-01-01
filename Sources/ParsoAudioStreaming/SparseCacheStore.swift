@@ -70,6 +70,11 @@ public actor SparseCacheStore {
     var metas: [String: Meta] = [:]
     var limitBytes: Int64
     private var protectedKeys: Set<String> = []
+    /// Bumped whenever an entry's blob is deleted, so a download that started
+    /// before the deletion cannot record its bytes against the new, empty file.
+    private var generations: [String: Int] = [:]
+
+    func generation(for key: String) -> Int { generations[key] ?? 0 }
 
     /// Nonisolated view of the same on-disk layout, for callers that need a
     /// synchronous "is this blob complete on disk" check without touching the
@@ -118,6 +123,24 @@ public actor SparseCacheStore {
         metas[key] = m
         persistMeta(key)
         await evictToFit(protecting: key)
+    }
+
+    /// `recordWrite` for a download that began at `generation`; ignored when the
+    /// entry has been removed since.
+    func recordWrite(range: Range<Int64>, for key: String, generation expected: Int) async {
+        guard generation(for: key) == expected else { return }
+        await recordWrite(range: range, for: key)
+    }
+
+    /// Throws away a streamed entry's cached audio so the next play downloads a
+    /// fresh copy, e.g. after a decode failure. Durable (offline) entries are
+    /// left alone: the user asked to keep those, and may be offline now.
+    /// Returns whether anything was discarded.
+    @discardableResult
+    public func discardStreamedCopy(for key: String) -> Bool {
+        guard let meta = metas[key], !meta.isDurable, meta.cachedBytes > 0 else { return false }
+        discardCachedBytes(for: key)
+        return true
     }
 
     /// Adopts a file written in one operation (background download) as a
@@ -298,6 +321,7 @@ public actor SparseCacheStore {
     // MARK: - Internals
 
     func remove(_ key: String) {
+        generations[key, default: 0] += 1
         let fm = FileManager.default
         for root in [evictable, durable] {
             try? fm.removeItem(at: root.blobURL(key))
@@ -308,6 +332,7 @@ public actor SparseCacheStore {
     }
 
     func discardCachedBytes(for key: String) {
+        generations[key, default: 0] += 1
         let root = root(for: key)
         try? FileManager.default.removeItem(at: root.blobURL(key))
         guard var meta = metas[key] else { return }
